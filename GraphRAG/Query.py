@@ -1,8 +1,8 @@
 # RAG pipeline for plant biology papers using Neo4j + Gemini/GPT/Ollama + LangChain
-# Requires env: GOOGLE_API_KEY, NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD, plus
-# OPENAI_API_KEY (LLM_PROVIDER=cloud, the default) or OLLAMA_BASE_URL
-# (LLM_PROVIDER=ollama). Importing this module (what `main.py` does at startup)
-# raises if any of those are missing or blank.
+# Requires env: GOOGLE_API_KEY, OPENAI_API_KEY, NEO4J_URI, NEO4J_USERNAME,
+# NEO4J_PASSWORD. Importing this module (what `main.py` does at startup) raises
+# if any of those are missing or blank. OLLAMA_BASE_URL is optional: setting it
+# adds OLLAMA_MODEL to the models the frontend can select.
 
 import os
 import argparse
@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import local
 from dotenv import load_dotenv
 from rich.logging import RichHandler
@@ -45,14 +46,13 @@ from taxon_filter import TAXON_ALIASES, metadata_matches_taxon, resolve_taxon_fi
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-# Which service answers every chat call (question analysis, relevance judge,
-# answer, accession steps): "cloud" uses the Gemini/GPT models in
-# `frontend/config/models.json`; "ollama" uses the single model `OLLAMA_MODEL`
-# served at `OLLAMA_BASE_URL`. Embeddings always use Gemini, because the
-# vectors stored in Neo4j were built with it.
-LLM_PROVIDER = (os.getenv("LLM_PROVIDER") or "cloud").strip().lower()
-if LLM_PROVIDER not in ("cloud", "ollama"):
-    raise RuntimeError(f"LLM_PROVIDER must be 'cloud' or 'ollama', not {LLM_PROVIDER!r}")
+# Every model the frontend can select lives in one list (`AVAILABLE_MODELS`),
+# and the provider follows the model chosen for a run (see `_model_provider`):
+# Gemini and GPT models come from `frontend/config/models.json`, `OLLAMA_MODEL`
+# from the Ollama server at `OLLAMA_BASE_URL`. Setting `OLLAMA_BASE_URL` adds
+# that model to the list; leaving it unset offers the cloud models alone.
+# Embeddings always use Gemini, because the vectors stored in Neo4j were built
+# with it.
 # Server root only, e.g. http://gpu001:11434 (no /api/chat).
 OLLAMA_BASE_URL = (os.getenv("OLLAMA_BASE_URL") or "").strip()
 OLLAMA_MODEL = (os.getenv("OLLAMA_MODEL") or "gpt-oss:120b").strip()
@@ -61,6 +61,19 @@ OLLAMA_MODEL = (os.getenv("OLLAMA_MODEL") or "gpt-oss:120b").strip()
 OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX") or 131072)
 # Thinking levels accepted by gpt-oss on Ollama (there is no "minimal").
 OLLAMA_REASONING_LEVELS = ("low", "medium", "high")
+OLLAMA_ENABLED = bool(OLLAMA_BASE_URL)
+
+# Which provider this run's internal helper calls (question analysis, relevance
+# judge, accession steps) use. `query()` sets it from the selected answer
+# model; the `llm`/`_reranker_llm` properties read it. A ContextVar rather than
+# a thread-local because `query()` runs in the event loop while the steps that
+# make those calls run in `asyncio.to_thread` workers, which copy the calling
+# context. Each request is its own task, so concurrent runs stay independent.
+_HELPER_PROVIDER: ContextVar[str] = ContextVar("helper_provider", default="google")
+
+
+def _active_provider() -> str:
+    return _HELPER_PROVIDER.get()
 
 # Checked at import so `uvicorn main:app` (and the `Query.py` CLI) fail
 # before any client is constructed. `USE_CACHE` and `ACCESSION_API_URL`
@@ -68,7 +81,7 @@ OLLAMA_REASONING_LEVELS = ("low", "medium", "high")
 # a missing URL when that path is used.
 REQUIRED_ENV_VARS = (
     "GOOGLE_API_KEY",
-    "OLLAMA_BASE_URL" if LLM_PROVIDER == "ollama" else "OPENAI_API_KEY",
+    "OPENAI_API_KEY",
     "NEO4J_URI",
     "NEO4J_USERNAME",
     "NEO4J_PASSWORD",
@@ -323,23 +336,22 @@ AVAILABLE_MODELS = _MODEL_CONFIG["models"]
 AVAILABLE_REASONING_LEVELS = _MODEL_CONFIG["reasoningLevels"]
 ANSWER_THINKING_LEVEL = _MODEL_CONFIG["defaultReasoningLevel"]
 REASONING_LEVEL_TO_THINKING_BUDGET = _MODEL_CONFIG["thinkingBudgets"]
-if LLM_PROVIDER == "ollama":
-    # `GEMINI_MODEL` is the default and helper model whatever the provider.
-    GEMINI_MODEL = OLLAMA_MODEL
-    AVAILABLE_MODELS = [OLLAMA_MODEL]
-    AVAILABLE_REASONING_LEVELS = list(OLLAMA_REASONING_LEVELS)
-    if ANSWER_THINKING_LEVEL not in AVAILABLE_REASONING_LEVELS:
-        ANSWER_THINKING_LEVEL = "medium"
+if OLLAMA_ENABLED and OLLAMA_MODEL not in AVAILABLE_MODELS:
+    # Offered alongside the cloud models. `GEMINI_MODEL` stays the default
+    # answer model, and `AVAILABLE_REASONING_LEVELS` keeps the cloud list, so
+    # "minimal" can be selected with this model too - `_ollama_llm` maps it to
+    # "low", the lowest level gpt-oss accepts.
+    AVAILABLE_MODELS = AVAILABLE_MODELS + [OLLAMA_MODEL]
 
 
 def _model_provider(model_name: str) -> str:
-    """ "ollama" for every model when `LLM_PROVIDER=ollama` (checked first:
-    "gpt-oss" also starts with "gpt-"). Otherwise "openai" for GPT models
-    (routed through `ChatOpenAI`/the Responses API), "google" for everything
-    else (Gemini, via `ChatGoogleGenerativeAI`). Add new GPT models to
+    """ "ollama" for `OLLAMA_MODEL`, checked first because "gpt-oss" also
+    starts with "gpt-". Otherwise "openai" for GPT models (routed through
+    `ChatOpenAI`/the Responses API), "google" for everything else (Gemini, via
+    `ChatGoogleGenerativeAI`). Add new GPT models to
     `frontend/config/models.json` freely - anything named "gpt-*" is picked up
     automatically."""
-    if LLM_PROVIDER == "ollama":
+    if OLLAMA_ENABLED and model_name == OLLAMA_MODEL:
         return "ollama"
     return "openai" if model_name.startswith("gpt-") else "google"
 
@@ -351,6 +363,10 @@ def _ollama_llm(reasoning_level: str) -> Any:
     cloud runs don't need `langchain-ollama` installed."""
     from langchain_ollama import ChatOllama
 
+    # The frontend offers the cloud reasoning levels, which include a
+    # "minimal" that gpt-oss does not accept.
+    if reasoning_level not in OLLAMA_REASONING_LEVELS:
+        reasoning_level = "low"
     return ChatOllama(
         model=OLLAMA_MODEL,
         base_url=OLLAMA_BASE_URL,
@@ -494,7 +510,19 @@ RERANK_MIN_SCORE = 2.0  # Exclude topic-only mentions; allow indirect and direct
 LITERATURE_UNJUDGED_FALLBACK_CHUNKS = 12  # Unscored passages kept, in search order, when the judge fails.
 RERANK_MAX_METADATA_CHARS = 3000  # Metadata scope shown to the evidence judge.
 # Lower-cost model used only for literature relevance scoring.
-RERANK_MODEL = OLLAMA_MODEL if LLM_PROVIDER == "ollama" else "gemini-2.5-flash"
+RERANK_MODEL = "gemini-2.5-flash"
+
+
+def _active_rerank_model() -> str:
+    """Model actually judging literature relevance in this run, for the token
+    tally and judge diagnostics."""
+    return OLLAMA_MODEL if _active_provider() == "ollama" else RERANK_MODEL
+
+
+def _active_helper_model() -> str:
+    """Model actually making this run's internal helper calls (question
+    analysis, accession extraction and presentation), for the token tally."""
+    return OLLAMA_MODEL if _active_provider() == "ollama" else GEMINI_MODEL
 
 # Jev (TypeSafe System One) question checks. Each asks one yes/no question
 # about the user's question and returns a probability; see
@@ -680,19 +708,17 @@ global_instruction_and_information = getPrompt("global_instruction_and_informati
 class PlantBioRAG:
     def __init__(self):
         self.emb = GoogleGenerativeAIEmbeddings(model=GEMINI_EMBEDDING_MODEL)
-        # Fixed model for internal helper calls (question/query expansion,
-        # accession extraction/presentation) - these aren't exposed to the
-        # frontend's model/reasoning selectors, only the final answer is.
-        if LLM_PROVIDER == "ollama":
-            self.llm = _ollama_llm("low")
-            self._reranker_llm = _ollama_llm("low")
-            logger.info("LLM provider: Ollama model %s at %s (num_ctx=%d)",
+        # Clients for internal helper calls (question/query expansion,
+        # accession extraction/presentation). The frontend's reasoning
+        # selector doesn't reach them - only the final answer - but its model
+        # selector does decide their provider, via `_active_provider()`.
+        # One client per provider, built on first use by the `llm` and
+        # `_reranker_llm` properties below.
+        self._helper_llm_cache: Dict[str, Any] = {}
+        self._reranker_llm_cache: Dict[str, Any] = {}
+        if OLLAMA_ENABLED:
+            logger.info("Ollama model %s offered at %s (num_ctx=%d)",
                         OLLAMA_MODEL, OLLAMA_BASE_URL, OLLAMA_NUM_CTX)
-        else:
-            self.llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL, temperature=0)
-            self._reranker_llm = ChatGoogleGenerativeAI(
-                model=RERANK_MODEL, temperature=0, thinking_budget=0
-            )
         self._chunk_reranker_usage = local()
         self._chunk_reranker_usage.value = {
             "model": RERANK_MODEL,
@@ -1185,7 +1211,7 @@ class PlantBioRAG:
         invalid_item_samples: list[str] = []
         self._chunk_reranker_usage.batches = []
         self._chunk_reranker_usage.value = {
-            "model": RERANK_MODEL,
+            "model": _active_rerank_model(),
             "calls": 0,
             "input_tokens": 0,
             "output_tokens": 0,
@@ -1307,7 +1333,7 @@ class PlantBioRAG:
                 candidate["reranker_text_truncated"] = len(candidate.get("text", "")) > RERANK_MAX_TEXT_CHARS
             prompt = make_prompt(batch)
             batch_trace = {
-                "batch": batch_number, "model": RERANK_MODEL,
+                "batch": batch_number, "model": _active_rerank_model(),
                 "candidate_ids_in_input_order": [item.get("diagnostic_id") or item.get("chunk_id") for item in batch],
                 "prompt": prompt, "prompt_chars": len(prompt),
                 "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
@@ -1339,7 +1365,7 @@ class PlantBioRAG:
                 batch_trace = {
                     "batch": len(self._chunk_reranker_usage.batches) + 1,
                     "retry": retry_number,
-                    "model": RERANK_MODEL,
+                    "model": _active_rerank_model(),
                     "candidate_ids_in_input_order": [item.get("diagnostic_id") or item.get("chunk_id") for item in batch],
                     "prompt": prompt,
                     "prompt_chars": len(prompt),
@@ -2026,7 +2052,7 @@ class PlantBioRAG:
             "triples": [],
             "chunk_reranker": {
                 "method": "LLM evidence relevance + marginal entity coverage per character",
-                "model": RERANK_MODEL,
+                "model": _active_rerank_model(),
                 "candidate_count": len(eligible_chunks),
                 "scored_count": scored_count,
                 "candidate_limit": rerank_pool_limit,
@@ -2235,6 +2261,37 @@ class PlantBioRAG:
             return "".join(pieces)
         return str(content) if content else str(resp)
 
+    # Clients for the internal helper calls, one per provider, built on first
+    # use. Both follow `_active_provider()`, which `query()` sets from the
+    # answer model selected for the run, so choosing the Ollama model in the
+    # frontend keeps every step of that run on Ollama. Runs that never set it,
+    # and GPT answers (which have always used Gemini helpers), get "google".
+    @property
+    def llm(self) -> Any:
+        provider = _active_provider()
+        client = self._helper_llm_cache.get(provider)
+        if client is None:
+            client = (
+                _ollama_llm("low") if provider == "ollama"
+                else ChatGoogleGenerativeAI(model=GEMINI_MODEL, temperature=0)
+            )
+            self._helper_llm_cache[provider] = client
+        return client
+
+    @property
+    def _reranker_llm(self) -> Any:
+        provider = _active_provider()
+        client = self._reranker_llm_cache.get(provider)
+        if client is None:
+            client = (
+                _ollama_llm("low") if provider == "ollama"
+                else ChatGoogleGenerativeAI(
+                    model=RERANK_MODEL, temperature=0, thinking_budget=0
+                )
+            )
+            self._reranker_llm_cache[provider] = client
+        return client
+
     def _llm_invoke(self, prompt: Any, diagnostics: Optional[dict] = None) -> str:
         resp = self.llm.invoke(prompt)
         if diagnostics is not None:
@@ -2336,7 +2393,7 @@ class PlantBioRAG:
         """
         )
         if diagnostics is not None:
-            diagnostics.update({"model": GEMINI_MODEL, "temperature": 0,
+            diagnostics.update({"model": _active_helper_model(), "temperature": 0,
                                 "prompt": prompt, "prompt_chars": len(prompt),
                                 "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()})
         logger.debug("Question analysis prompt: %s chars", f"{len(prompt):,}")
@@ -3116,7 +3173,7 @@ Input JSON:
     # of Gemini's `include_thoughts=True`. Reasoning-model temperature
     # constraints are handled by `ChatOpenAI` itself (it silently drops an
     # unsupported `temperature`), so none is passed here. With
-    # `LLM_PROVIDER=ollama` the client comes from `_ollama_llm` instead.
+    # For `OLLAMA_MODEL` the client comes from `_ollama_llm` instead.
     def _get_answer_llm(
         self, model_name: str, reasoning_level: str
     ) -> Any:
@@ -3179,7 +3236,7 @@ Input JSON:
         extraction_diagnostics: dict = {}
         with log_step("Extract relevant accessions", 6, token_tally) as step:
             accessions = self._extract_accessions(q, answer, species, extraction_diagnostics)
-            step["model"] = GEMINI_MODEL
+            step["model"] = _active_helper_model()
             step["usage"] = extraction_diagnostics.get("usage_metadata")
         logger.info("[Relevant Accessions]: %s", accessions)
 
@@ -3247,6 +3304,12 @@ Input JSON:
         resolved_model_name = _resolve_model_name(model_name)
         resolved_reasoning_level = _resolve_reasoning_level(reasoning_level)
         max_context_chars = _resolve_max_context_chars(max_context_chars)
+        # The internal helper calls follow the selected answer model's
+        # provider, so an Ollama answer involves no cloud chat call at all.
+        # GPT answers keep the Gemini helpers they have always used.
+        _HELPER_PROVIDER.set(
+            "ollama" if _model_provider(resolved_model_name) == "ollama" else "google"
+        )
         logger.info(
             "Using model=%s reasoning_level=%s max_context_chars=%d",
             resolved_model_name,
@@ -3475,7 +3538,7 @@ Input JSON:
                         )
                         if presentation_diagnostics.get("usage_metadata"):
                             token_tally.append(_token_tally_entry(
-                                "Summarise and present accession results", GEMINI_MODEL,
+                                "Summarise and present accession results", _active_helper_model(),
                                 presentation_diagnostics["usage_metadata"],
                             ))
                     except Exception as e:
@@ -3542,10 +3605,10 @@ Input JSON:
 
             category_usage = grounding_diagnostics.get("category_selection", {}).get("usage_metadata")
             if category_usage:
-                token_tally.append(_token_tally_entry("Metadata category selection", GEMINI_MODEL, category_usage))
+                token_tally.append(_token_tally_entry("Metadata category selection", _active_helper_model(), category_usage))
             if grounding_diagnostics.get("usage_metadata"):
                 token_tally.append(_token_tally_entry(
-                    "Metadata entity extraction", GEMINI_MODEL,
+                    "Metadata entity extraction", _active_helper_model(),
                     grounding_diagnostics["usage_metadata"],
                 ))
             if grounding_diagnostics.get("grounded_question"):
@@ -3691,7 +3754,7 @@ Input JSON:
 
                         presentation_diagnostics: dict = {}
                         with log_step("Summarise and present accession results", 8, token_tally) as step:
-                            step["model"] = GEMINI_MODEL
+                            step["model"] = _active_helper_model()
                             try:
                                 accession_summary = await asyncio.to_thread(
                                     self._present_accession_results, q, api_response,
@@ -3767,7 +3830,6 @@ def main():
     async def _run():
         answer_parts = []
         final_state = None
-        start_time = time.perf_counter()
         async for event in rag.query(
             args.query,
             max_context_chars=args.max_context_chars,
@@ -3775,11 +3837,11 @@ def main():
             reasoning_level=args.reasoning_level,
         ):
             if isinstance(event, TextEvent):
-                elapsed = time.perf_counter() - start_time
-                print(f"[{elapsed:6.2f}s] {event.text!r}")
+                print(event.text, end="", flush=True)
                 answer_parts.append(event.text)
             elif isinstance(event, (ResultEvent, ErrorEvent)):
                 final_state = event.state
+        print()
         return "".join(answer_parts), final_state
 
     answer, final_state = asyncio.run(_run())
