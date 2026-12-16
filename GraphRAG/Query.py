@@ -1,6 +1,7 @@
-# RAG pipeline for plant biology papers using Neo4j + Gemini/GPT + LangChain
-# Requires env: GOOGLE_API_KEY, OPENAI_API_KEY, NEO4J_URI, NEO4J_USERNAME,
-# NEO4J_PASSWORD. Importing this module (what `main.py` does at startup)
+# RAG pipeline for plant biology papers using Neo4j + Gemini/GPT/Ollama + LangChain
+# Requires env: GOOGLE_API_KEY, NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD, plus
+# OPENAI_API_KEY (LLM_PROVIDER=cloud, the default) or OLLAMA_BASE_URL
+# (LLM_PROVIDER=ollama). Importing this module (what `main.py` does at startup)
 # raises if any of those are missing or blank.
 
 import os
@@ -44,13 +45,30 @@ from taxon_filter import TAXON_ALIASES, metadata_matches_taxon, resolve_taxon_fi
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
+# Which service answers every chat call (question analysis, relevance judge,
+# answer, accession steps): "cloud" uses the Gemini/GPT models in
+# `frontend/config/models.json`; "ollama" uses the single model `OLLAMA_MODEL`
+# served at `OLLAMA_BASE_URL`. Embeddings always use Gemini, because the
+# vectors stored in Neo4j were built with it.
+LLM_PROVIDER = (os.getenv("LLM_PROVIDER") or "cloud").strip().lower()
+if LLM_PROVIDER not in ("cloud", "ollama"):
+    raise RuntimeError(f"LLM_PROVIDER must be 'cloud' or 'ollama', not {LLM_PROVIDER!r}")
+# Server root only, e.g. http://gpu001:11434 (no /api/chat).
+OLLAMA_BASE_URL = (os.getenv("OLLAMA_BASE_URL") or "").strip()
+OLLAMA_MODEL = (os.getenv("OLLAMA_MODEL") or "gpt-oss:120b").strip()
+# Context window in tokens. Ollama silently truncates prompts that exceed it,
+# and reloads the model when it changes, so every call uses the same value.
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX") or 131072)
+# Thinking levels accepted by gpt-oss on Ollama (there is no "minimal").
+OLLAMA_REASONING_LEVELS = ("low", "medium", "high")
+
 # Checked at import so `uvicorn main:app` (and the `Query.py` CLI) fail
 # before any client is constructed. `USE_CACHE` and `ACCESSION_API_URL`
 # stay optional: cache defaults off, and accession lookups already report
 # a missing URL when that path is used.
 REQUIRED_ENV_VARS = (
     "GOOGLE_API_KEY",
-    "OPENAI_API_KEY",
+    "OLLAMA_BASE_URL" if LLM_PROVIDER == "ollama" else "OPENAI_API_KEY",
     "NEO4J_URI",
     "NEO4J_USERNAME",
     "NEO4J_PASSWORD",
@@ -305,14 +323,41 @@ AVAILABLE_MODELS = _MODEL_CONFIG["models"]
 AVAILABLE_REASONING_LEVELS = _MODEL_CONFIG["reasoningLevels"]
 ANSWER_THINKING_LEVEL = _MODEL_CONFIG["defaultReasoningLevel"]
 REASONING_LEVEL_TO_THINKING_BUDGET = _MODEL_CONFIG["thinkingBudgets"]
+if LLM_PROVIDER == "ollama":
+    # `GEMINI_MODEL` is the default and helper model whatever the provider.
+    GEMINI_MODEL = OLLAMA_MODEL
+    AVAILABLE_MODELS = [OLLAMA_MODEL]
+    AVAILABLE_REASONING_LEVELS = list(OLLAMA_REASONING_LEVELS)
+    if ANSWER_THINKING_LEVEL not in AVAILABLE_REASONING_LEVELS:
+        ANSWER_THINKING_LEVEL = "medium"
 
 
 def _model_provider(model_name: str) -> str:
-    """ "openai" for GPT models (routed through `ChatOpenAI`/the Responses
-    API), "google" for everything else (Gemini, via
-    `ChatGoogleGenerativeAI`). Add new GPT models to `frontend/config/models.json`
-    freely - anything named "gpt-*" is picked up automatically."""
+    """ "ollama" for every model when `LLM_PROVIDER=ollama` (checked first:
+    "gpt-oss" also starts with "gpt-"). Otherwise "openai" for GPT models
+    (routed through `ChatOpenAI`/the Responses API), "google" for everything
+    else (Gemini, via `ChatGoogleGenerativeAI`). Add new GPT models to
+    `frontend/config/models.json` freely - anything named "gpt-*" is picked up
+    automatically."""
+    if LLM_PROVIDER == "ollama":
+        return "ollama"
     return "openai" if model_name.startswith("gpt-") else "google"
+
+
+def _ollama_llm(reasoning_level: str) -> Any:
+    """Client for `OLLAMA_MODEL` through Ollama's native API, which (unlike
+    its OpenAI-compatible one) accepts `num_ctx` per request. Thinking text
+    arrives in `additional_kwargs["reasoning_content"]`. Imported here so
+    cloud runs don't need `langchain-ollama` installed."""
+    from langchain_ollama import ChatOllama
+
+    return ChatOllama(
+        model=OLLAMA_MODEL,
+        base_url=OLLAMA_BASE_URL,
+        temperature=0,
+        num_ctx=OLLAMA_NUM_CTX,
+        reasoning=reasoning_level,
+    )
 
 
 def _model_supports_thinking_level(model_name: str) -> bool:
@@ -448,7 +493,8 @@ RERANK_MISSING_RETRY_LIMIT = 1  # Retry only passages omitted or malformed in ju
 RERANK_MIN_SCORE = 2.0  # Exclude topic-only mentions; allow indirect and direct evidence.
 LITERATURE_UNJUDGED_FALLBACK_CHUNKS = 12  # Unscored passages kept, in search order, when the judge fails.
 RERANK_MAX_METADATA_CHARS = 3000  # Metadata scope shown to the evidence judge.
-RERANK_MODEL = "gemini-2.5-flash"  # Lower-cost model used only for literature relevance scoring.
+# Lower-cost model used only for literature relevance scoring.
+RERANK_MODEL = OLLAMA_MODEL if LLM_PROVIDER == "ollama" else "gemini-2.5-flash"
 
 # Jev (TypeSafe System One) question checks. Each asks one yes/no question
 # about the user's question and returns a probability; see
@@ -637,10 +683,16 @@ class PlantBioRAG:
         # Fixed model for internal helper calls (question/query expansion,
         # accession extraction/presentation) - these aren't exposed to the
         # frontend's model/reasoning selectors, only the final answer is.
-        self.llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL, temperature=0)
-        self._reranker_llm = ChatGoogleGenerativeAI(
-            model=RERANK_MODEL, temperature=0, thinking_budget=0
-        )
+        if LLM_PROVIDER == "ollama":
+            self.llm = _ollama_llm("low")
+            self._reranker_llm = _ollama_llm("low")
+            logger.info("LLM provider: Ollama model %s at %s (num_ctx=%d)",
+                        OLLAMA_MODEL, OLLAMA_BASE_URL, OLLAMA_NUM_CTX)
+        else:
+            self.llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL, temperature=0)
+            self._reranker_llm = ChatGoogleGenerativeAI(
+                model=RERANK_MODEL, temperature=0, thinking_budget=0
+            )
         self._chunk_reranker_usage = local()
         self._chunk_reranker_usage.value = {
             "model": RERANK_MODEL,
@@ -656,7 +708,7 @@ class PlantBioRAG:
         # thought text - other `_llm_invoke` calls (JSON extraction,
         # accession presentation) would otherwise pay for unused thinking
         # tokens.
-        self._answer_llm_cache: Dict[Tuple[str, str], ChatGoogleGenerativeAI] = {}
+        self._answer_llm_cache: Dict[Tuple[str, str], Any] = {}
         jev_api_key = os.getenv("JEV_API_KEY", "").strip()
         self._jev = (
             TypeSafeClient(api_key=jev_api_key, model=JEV_MODEL, timeout=JEV_TIMEOUT_SECONDS)
@@ -2231,6 +2283,10 @@ class PlantBioRAG:
         thinking = PlantBioRAG._thinking_from_parts(getattr(resp, "content", None))
         if thinking:
             return thinking
+        # `ChatOllama` keeps thinking text out of `.content` entirely.
+        thinking = (getattr(resp, "additional_kwargs", None) or {}).get("reasoning_content")
+        if isinstance(thinking, str) and thinking:
+            return thinking
         return PlantBioRAG._thinking_from_parts(getattr(resp, "content_blocks", None))
 
     # Jev yes/no question checks. Each returns the probability of "yes" and
@@ -3059,14 +3115,17 @@ Input JSON:
     # content block for `_message_thinking` to read - the OpenAI analogue
     # of Gemini's `include_thoughts=True`. Reasoning-model temperature
     # constraints are handled by `ChatOpenAI` itself (it silently drops an
-    # unsupported `temperature`), so none is passed here.
+    # unsupported `temperature`), so none is passed here. With
+    # `LLM_PROVIDER=ollama` the client comes from `_ollama_llm` instead.
     def _get_answer_llm(
         self, model_name: str, reasoning_level: str
-    ) -> Union[ChatGoogleGenerativeAI, ChatOpenAI]:
+    ) -> Any:
         key = (model_name, reasoning_level)
         llm = self._answer_llm_cache.get(key)
         if llm is None:
-            if _model_provider(model_name) == "openai":
+            if _model_provider(model_name) == "ollama":
+                llm = _ollama_llm(reasoning_level)
+            elif _model_provider(model_name) == "openai":
                 llm = ChatOpenAI(
                     model=model_name,
                     reasoning_effort=reasoning_level,
