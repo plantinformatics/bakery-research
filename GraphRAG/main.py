@@ -246,6 +246,10 @@ async def run_agent(input: RunAgentInput) -> StreamingResponse:
     )
 
 
+# Also on GET /agent: in production the proxy maps its root to /agent, so the
+# public agent URL has no "/agent" suffix for `frontend/lib/agent.ts` to swap
+# for "/options", and the frontend requests its options from the agent URL.
+@app.get("/agent")
 @app.get("/options")
 async def get_options() -> dict:
     """Model/reasoning choices for the frontend's selectors
