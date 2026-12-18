@@ -56,8 +56,10 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 # Server root only, e.g. http://gpu001:11434 (no /api/chat).
 OLLAMA_BASE_URL = (os.getenv("OLLAMA_BASE_URL") or "").strip()
 OLLAMA_MODEL = (os.getenv("OLLAMA_MODEL") or "gpt-oss:120b").strip()
-# Context window in tokens. Ollama silently truncates prompts that exceed it,
-# and reloads the model when it changes, so every call uses the same value.
+# Context window in tokens, fixed for the process. Ollama silently truncates
+# prompts longer than this - no error, and the dropped tail is where the entity
+# relationships sit - so the window in use is reported to the frontend by
+# `GET /options` and shown under the composer.
 OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX") or 131072)
 # Thinking levels accepted by gpt-oss on Ollama (there is no "minimal").
 OLLAMA_REASONING_LEVELS = ("low", "medium", "high")
@@ -221,7 +223,7 @@ def summarise_token_tally(
         entries_by_model.setdefault(entry["model"] or "unknown model", []).append(entry)
     by_model = {model: sum_usage(entries) for model, entries in entries_by_model.items()}
 
-    logger.info("─" * 60)
+    logger.info("-" * 60)
     logger.info(
         "End Query - total usage%s: %s",
         f" ({elapsed_seconds:.1f} sec.)" if elapsed_seconds is not None else "",
@@ -244,7 +246,7 @@ GEMINI_EMBEDDING_MODEL = "models/gemini-embedding-001"
 
 # Answer-generation models and reasoning levels selectable from the
 # frontend (`frontend/components/model-selector.tsx`). Edit
-# `frontend/config/models.json` — this module only loads and checks it.
+# `frontend/config/models.json` - this module only loads and checks it.
 # `GraphRAG/main.py` exposes the same values via `GET /options`.
 # `PlantBioRAG.query()` falls back to `defaultModel` /
 # `defaultReasoningLevel` only when no selection was made at all (e.g. an
@@ -356,11 +358,19 @@ def _model_provider(model_name: str) -> str:
     return "openai" if model_name.startswith("gpt-") else "google"
 
 
-def _ollama_llm(reasoning_level: str) -> Any:
+def _ollama_llm(reasoning_level: str, thinking: bool = True) -> Any:
     """Client for `OLLAMA_MODEL` through Ollama's native API, which (unlike
     its OpenAI-compatible one) accepts `num_ctx` per request. Thinking text
     arrives in `additional_kwargs["reasoning_content"]`. Imported here so
-    cloud runs don't need `langchain-ollama` installed."""
+    cloud runs don't need `langchain-ollama` installed.
+
+    `thinking=False` sends Ollama's `think: false`, suppressing the model's
+    thinking trace. Steps that emit scores or JSON rather than prose pass it,
+    because the trace dominates their cost: measured on gemma4:31b-it-bf16,
+    an identical request returned 93 output tokens with thinking and 2
+    without, and that model generates at ~43 tokens/second while processing
+    prompts at ~5,100. Generation is the only cost that matters, so a trace
+    nobody reads is most of the bill."""
     from langchain_ollama import ChatOllama
 
     # The frontend offers the cloud reasoning levels, which include a
@@ -372,7 +382,7 @@ def _ollama_llm(reasoning_level: str) -> Any:
         base_url=OLLAMA_BASE_URL,
         temperature=0,
         num_ctx=OLLAMA_NUM_CTX,
-        reasoning=reasoning_level,
+        reasoning=reasoning_level if thinking else False,
     )
 
 
@@ -391,6 +401,12 @@ def _thinking_kwargs(model_name: str, reasoning_level: str) -> Dict[str, Any]:
     if _model_supports_thinking_level(model_name):
         return {"thinking_level": reasoning_level}
     return {"thinking_budget": REASONING_LEVEL_TO_THINKING_BUDGET[reasoning_level]}
+
+
+class _JudgeSkipped(Exception):
+    """Raised internally to take the existing unjudged path when the literature
+    relevance judge is deliberately skipped (see
+    `OLLAMA_SKIP_LITERATURE_JUDGE`), rather than duplicating that path."""
 
 
 class UnavailableModelSelectionError(ValueError):
@@ -584,6 +600,19 @@ PRETZEL_DOCS_URL = os.getenv("PRETZEL_DOCS_URL") or "https://docs.plantinformati
 # (`RERANK_BATCH_SIZE` chunks each).
 LITERATURE_CHUNKS_TO_RERANK_MIN = 48
 LITERATURE_CHUNKS_TO_RERANK_MAX = 180
+# When a question resolves to named subjects (e.g. the 10 wheat genomes), the
+# judge pool is reserved for passages naming one of them; this many naming none
+# still get through, for indirect evidence such as a gene's pleiotropy.
+LITERATURE_BACKGROUND_PASSAGES = 3
+# Runs answered by the local Ollama model skip the literature relevance judge.
+# It dominates their runtime - 722s of a 901s run on gemma4:31b-it-bf16 - because
+# it must emit one assessment per resolved subject per passage, and at that size
+# the responses were unparseable for half the batches. Concurrency does not help:
+# the GPU delivers one model's worth of tokens per second however many requests
+# are in flight, so total output is the only lever. Skipping means passages are
+# taken in search-ranking order up to the literature budget with no relevance
+# check, which the answer prompt is told about. Cloud runs are unaffected.
+OLLAMA_SKIP_LITERATURE_JUDGE = True
 LITERATURE_CONTEXT_CHARS_PER_RERANK_CHUNK = 1000  # About the rendered size of one literature chunk.
 MAX_CHARACTERS = 50000  # The final size of the literature context sent to the LLM.
 
@@ -1805,7 +1834,7 @@ class PlantBioRAG:
             # background allowance for indirect gene/locus interpretation.
             background = [item for item in candidate_ranked
                           if item.get("rejection_reason") is None
-                          and not item.get("cohort_match_entities")][:3]
+                          and not item.get("cohort_match_entities")][:LITERATURE_BACKGROUND_PASSAGES]
             background_ids = {id(item) for item in background}
             for item in eligible_chunks:
                 if not item.get("cohort_match_entities") and id(item) not in background_ids:
@@ -1882,7 +1911,38 @@ class PlantBioRAG:
         for item in rerank_pool:
             item["subject_questions"] = questions_by_subject
         reranker_started = time.perf_counter()
+        judge_skipped = OLLAMA_SKIP_LITERATURE_JUDGE and _active_provider() == "ollama"
+        if judge_skipped:
+            logger.info(
+                "Literature relevance judge skipped for local model %s: "
+                "%d candidate passages kept in search-ranking order",
+                OLLAMA_MODEL, len(rerank_pool),
+            )
+            for item in rerank_pool:
+                item.update({"semantic_score": None,
+                             "semantic_reason": "Relevance judge skipped for local model",
+                             "evidence_entities": [],
+                             # These passages were chosen for the judge pool; only
+                             # the judging itself was skipped. Without this they
+                             # are rejected below as "Outside semantic reranker
+                             # candidate pool" and no literature reaches the answer.
+                             "sent_to_relevance_ranker": True})
+            # `_semantic_rerank_chunks` normally initialises this thread's usage
+            # record. It never runs here, and the thread-local starts empty in
+            # each `asyncio.to_thread` worker, so the diagnostics below would
+            # raise AttributeError on `.value`.
+            self._chunk_reranker_usage.batches = []
+            self._chunk_reranker_usage.value = {
+                "model": _active_rerank_model(),
+                "calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "available": False,
+            }
         try:
+            if judge_skipped:
+                raise _JudgeSkipped
             rerank_results = self._semantic_rerank_chunks(
                 relevance_question, expanded_queries, metadata_context, rerank_pool
             )
@@ -1897,6 +1957,8 @@ class PlantBioRAG:
             if missing_count:
                 reranker_error = f"{missing_count} of {len(rerank_pool)} passages have no judge score after retry"
                 logger.warning("Literature semantic reranker: %s", reranker_error)
+        except _JudgeSkipped:
+            pass
         except Exception as error:
             logger.warning("Literature semantic reranking failed; using candidate order: %s", error)
             reranker_error = str(error)
@@ -1933,7 +1995,7 @@ class PlantBioRAG:
                 # ranked_pool already places them after every judged passage.
                 item["judge_unavailable"] = True
                 unjudged_position += 1
-                if unjudged_position > LITERATURE_UNJUDGED_FALLBACK_CHUNKS:
+                if not judge_skipped and unjudged_position > LITERATURE_UNJUDGED_FALLBACK_CHUNKS:
                     item["rejection_reason"] = "Judge unavailable after retry; beyond unjudged fallback limit"
             if semantic_available and item.get("semantic_score") is not None and item["semantic_score"] < RERANK_MIN_SCORE:
                 item["rejection_reason"] = "Below semantic relevance threshold"
@@ -2061,8 +2123,9 @@ class PlantBioRAG:
                 "minimum_score": RERANK_MIN_SCORE,
                 "missing_score_count": sum(item.get("semantic_score") is None for item in rerank_pool),
                 "retry_calls": sum(bool(batch.get("retry")) for batch in getattr(self._chunk_reranker_usage, "batches", [])),
-                "token_usage": dict(self._chunk_reranker_usage.value),
+                "token_usage": dict(getattr(self._chunk_reranker_usage, "value", {}) or {}),
                 "fallback_error": reranker_error,
+                "skipped": judge_skipped,
                 "unjudged_fallback_included": len(unjudged_chunks),
             },
         }
@@ -2076,11 +2139,17 @@ class PlantBioRAG:
         if unjudged_chunks:
             missing_scores = sum(item.get("semantic_score") is None for item in rerank_pool)
             parts.append(
-                "\n### Unverified context chunks (relevance judge unavailable):\n"
-                f"The relevance judge could not score {missing_scores} of {len(rerank_pool)} candidate passages. "
-                f"The {len(unjudged_chunks)} passages below were included by search ranking only and were not "
-                "checked for relevance. Use them with caution, and state in the Limitations section that "
-                "the relevance judge failed for part of the literature evidence.\n"
+                (f"\n### Unchecked context chunks (relevance judge not run):\n"
+                 f"The {len(unjudged_chunks)} passages below were selected by search ranking only and "
+                 "were not checked for relevance, so some may be unrelated to the question. Use them "
+                 "with caution, and state in the Limitations section that the literature evidence was "
+                 "not relevance-checked.\n"
+                 if judge_skipped else
+                 f"\n### Unverified context chunks (relevance judge unavailable):\n"
+                 f"The relevance judge could not score {missing_scores} of {len(rerank_pool)} candidate passages. "
+                 f"The {len(unjudged_chunks)} passages below were included by search ranking only and were not "
+                 "checked for relevance. Use them with caution, and state in the Limitations section that "
+                 "the relevance judge failed for part of the literature evidence.\n")
                 + os.linesep.join(unjudged_chunks)
             )
 
@@ -2272,7 +2341,7 @@ class PlantBioRAG:
         client = self._helper_llm_cache.get(provider)
         if client is None:
             client = (
-                _ollama_llm("low") if provider == "ollama"
+                _ollama_llm("low", thinking=False) if provider == "ollama"
                 else ChatGoogleGenerativeAI(model=GEMINI_MODEL, temperature=0)
             )
             self._helper_llm_cache[provider] = client
@@ -2284,7 +2353,7 @@ class PlantBioRAG:
         client = self._reranker_llm_cache.get(provider)
         if client is None:
             client = (
-                _ollama_llm("low") if provider == "ollama"
+                _ollama_llm("low", thinking=False) if provider == "ollama"
                 else ChatGoogleGenerativeAI(
                     model=RERANK_MODEL, temperature=0, thinking_budget=0
                 )
@@ -3771,7 +3840,7 @@ Input JSON:
                             + accession_summary
                         )
                     else:
-                        appended_text = "\n\n[AGG accession lookup failed — API unavailable or returned no data.]"
+                        appended_text = "\n\n[AGG accession lookup failed - API unavailable or returned no data.]"
                 else:
                     appended_text = "\n\n[No accessions could be confidently selected as direct answers to your question for AGG lookup.]"
                 full_answer += appended_text
